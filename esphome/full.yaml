@@ -1,0 +1,721 @@
+# APsystems EZ1-M -- full ESPHome config.
+# Everything the vendor firmware (DCM 1.7.0 / 1.3.17) reads from or sends to the
+# DSP. Protocol reference: ../PROTOCOL.md. For a minimal start see lean.yaml.
+
+substitutions:
+  name: apsystems-ez1
+  friendly_name: APsystems EZ1
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-c2-devkitm-1
+  variant: esp32c2
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_XTAL_FREQ_26: "y"
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${friendly_name} Fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+# Batch flash writes (lifetime-energy globals): at most one write every 10 min.
+preferences:
+  flash_write_interval: 10min
+
+globals:
+  # Lifetime energy, the way the vendor firmware does it: keep the total of
+  # all *finished* DSP sessions plus the last session counter in flash. The
+  # DSP counter only resets when the DSP restarts (each sunrise), so after an
+  # ESP reboot a counter that went down means "new session, close the old
+  # one", and one that didn't means "same session, keep counting".
+  # Flash writes are batched by `preferences` (header).
+  - id: e_base               # kWh of all finished DSP sessions
+    type: float
+    restore_value: true
+    initial_value: '0.0'
+  - id: e_last_session       # last seen session energy (kWh)
+    type: float
+    restore_value: true
+    initial_value: '0.0'
+  - id: last_status_ms       # millis() of the last valid 0xBB status reply
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: poll_tick
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: params_loaded        # 0xDE / 0xDC replies seen since boot
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: cp_count             # vendor "cpProCount" (status bit p[13].4 set)
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: nocp_count           # vendor "noCpProCount" (consecutive polls without it)
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+uart:
+  id: uart_inverter
+  tx_pin: GPIO2
+  rx_pin: GPIO1
+  baud_rate: 57600
+  # debug/dummy_receiver drives the parser: nothing else reads the UART,
+  # so the debug component drains it and hands us one frame per 200 ms gap.
+  debug:
+    direction: RX
+    dummy_receiver: true
+    after:
+      timeout: 200ms
+    sequence:
+      - lambda: |-
+          // ---- Frame: FB FB <len> <data[len]> <chk_hi> <chk_lo> FE FE ----
+          if (bytes.size() < 8 || bytes[0] != 0xFB || bytes[1] != 0xFB) return;
+          const uint8_t len = bytes[2];
+          if (bytes.size() < (size_t)(len + 7)) return;
+          if (bytes[len + 5] != 0xFE || bytes[len + 6] != 0xFE) return;
+          uint16_t chk = 0;
+          for (size_t i = 2; i < (size_t)(len + 3); i++) chk += bytes[i];
+          const bool chk_ok = bytes[len + 3] == (uint8_t)(chk >> 8) &&
+                              bytes[len + 4] == (uint8_t)(chk & 0xFF);
+
+          const uint8_t *p = &bytes[4];
+          auto u16 = [&](int i) -> uint16_t { return (p[i] << 8) | p[i + 1]; };
+          auto u24 = [&](int i) -> uint32_t { return ((uint32_t)p[i] << 16) | (p[i + 1] << 8) | p[i + 2]; };
+          // 10k NTC on a 12-bit ADC, vendor Steinhart-Hart coefficients.
+          auto ntc = [](uint16_t raw) -> float {
+            if (raw == 0 || raw >= 4095) return NAN;
+            double lr = log((4095.0 / raw - 1.0) * 10000.0);
+            return (float)(1e7 / (8208.56 + 2637.38 * lr + 1.33 * lr * lr * lr) - 273.15);
+          };
+          // Internal DC-power units -> AC watts (inverse of the vendor's
+          // 5e-5*P^2 + 1.0008*P + 18.058 loss model).
+          auto dc_to_ac = [](float t) -> float {
+            float d = 1.0016006f - 0.0002f * (18.058f - t);
+            if (d <= 0) return NAN;
+            return roundf((sqrtf(d) - 1.0008f) / 1.0e-4f);
+          };
+
+          // ================= 0xBB status reply (99 bytes) =================
+          if (bytes[3] == 0xBB && len == 0x5C) {
+            if (!chk_ok) { ESP_LOGW("ez1", "BB checksum mismatch"); return; }
+            id(last_status_ms) = millis();
+
+            char buf[24];
+            snprintf(buf, sizeof(buf), "%u", (unsigned)(u16(2) * 1000u + u16(4)));
+            id(dsp_version).publish_state(buf);
+
+            const float v1 = u16(16) * 0.02016f, v2 = u16(18) * 0.02016f;
+            const float i1 = u16(20) * 0.0117f,  i2 = u16(22) * 0.0117f;
+            id(ch1_dc_voltage).publish_state(v1);
+            id(ch2_dc_voltage).publish_state(v2);
+            id(ch1_dc_current).publish_state(i1);
+            id(ch2_dc_current).publish_state(i2);
+            id(ch1_dc_power).publish_state(v1 * i1);
+            id(ch2_dc_power).publish_state(v2 * i2);
+            id(total_dc_power).publish_state(roundf(v1 * i1 + v2 * i2));
+
+            id(grid_voltage).publish_state(u16(24) * 0.268f);
+            id(grid_frequency).publish_state(u16(26) * 0.01f);
+            id(inverter_runtime).publish_state(u16(28));
+
+            const float pw = u16(30);
+            const float q  = (int16_t)u16(32);
+            id(ac_power).publish_state(pw);
+            id(reactive_power).publish_state(q);
+            id(apparent_power).publish_state(sqrtf(pw * pw + q * q));
+            id(bus_voltage).publish_state(u16(36) * 0.32267f);
+            const float t = ntc(u16(38));
+            if (!std::isnan(t)) id(inverter_temperature).publish_state(t);
+
+            // Energy since DSP start-up (resets every sunrise). Vendor scale:
+            // raw * 1.674e-8 kWh, * 0.925 to estimate AC-side energy.
+            const uint32_t e1 = ((uint32_t)p[40] << 24) | ((uint32_t)p[41] << 16) | (p[42] << 8) | p[43];
+            const uint32_t e2 = ((uint32_t)p[44] << 24) | ((uint32_t)p[45] << 16) | (p[46] << 8) | p[47];
+            const float k1 = (float)(e1 * 1.674e-8 * 0.925);
+            const float k2 = (float)(e2 * 1.674e-8 * 0.925);
+            id(ch1_session_energy).publish_state(k1);
+            id(ch2_session_energy).publish_state(k2);
+            const float session = k1 + k2;
+            id(daily_energy).publish_state(session);
+            if (session < id(e_last_session) - 0.001f)
+              id(e_base) += id(e_last_session);         // counter reset: previous session finished
+            id(e_last_session) = session;
+            id(lifetime_energy).publish_state(id(e_base) + session);
+
+            // State byte. Values observed by the repo, not used by the vendor code.
+            switch (p[48]) {
+              case 0x00: id(inverter_state).publish_state("Producing"); break;
+              case 0x02: id(inverter_state).publish_state("Standby"); break;
+              case 0x03: id(inverter_state).publish_state("Ramping up"); break;
+              default: snprintf(buf, sizeof(buf), "Unknown 0x%02X", p[48]);
+                       id(inverter_state).publish_state(buf);
+            }
+
+            // Alarm bits p[11..15]. Named ones follow the vendor's /getAlarm.
+            id(alarm_off_grid).publish_state(p[11] & 0x04);
+            id(alarm_dc1_short).publish_state(p[11] & 0x01);
+            id(alarm_dc2_short).publish_state(p[11] & 0x02);
+            snprintf(buf, sizeof(buf), "%02X %02X %02X %02X %02X", p[11], p[12], p[13], p[14], p[15]);
+            id(alarm_raw).publish_state(buf);
+            // Output fault, same heuristic as the vendor: status bit p[13].4 has
+            // been set for >29 polls (gaps of at most 2) while both channels
+            // deliver <= 29 W.
+            if (p[13] & 0x10) { id(cp_count)++; id(nocp_count) = 0; }
+            else id(nocp_count)++;
+            id(alarm_output_fault).publish_state(id(cp_count) > 29 && id(nocp_count) <= 2 &&
+                                                 v1 * i1 <= 29.0f && v2 * i2 <= 29.0f);
+
+            // Power-limit setpoint (same encoding as the 0xE1 command).
+            // 798 = raw for 30 W minus one count of slack; 0 = 0 W setpoint.
+            const uint16_t lim = u16(50);
+            if (lim >= 798) {
+              float w = dc_to_ac((float)(lim << 8) / 4247.88134f);
+              if (!std::isnan(w)) {
+                if (w > 800.0f) w = 800.0f;   // factory "no limit" decodes above 800
+                if (std::isnan(id(power_limit).state) || fabsf(id(power_limit).state - w) >= 0.5f)
+                  id(power_limit).publish_state(w);
+              }
+            }
+            // Output target the 1.3.17 vendor firmware reads for its zero-export
+            // loop. Meaning inferred: the limit the DSP is applying right now.
+            id(effective_limit).publish_state(dc_to_ac(u16(57) * 0.06027f));
+            return;
+          }
+
+          // ============ 0xDD parameter replies (99 bytes, sub-type in p[0]) ============
+          // The vendor does not verify the checksum on these, so neither do we.
+          if (bytes[3] == 0xDD && len == 0x5C) {
+            if (p[0] == 0xDD) {                     // parameter block 1: grid protection
+              const uint8_t st = p[73];
+              id(inverter_onoff).publish_state(((st >> 4) & 3) == 1);
+              id(gfdi_status).publish_state(st >> 6);
+              id(ird_status).publish_state((st >> 2) & 3);
+              id(prot_ov_fast).publish_state(u16(1) * 0.268f);
+              id(prot_uv_fast).publish_state(u16(3) * 0.268f);
+              id(prot_ov_slow).publish_state(u16(5) * 0.268f);
+              id(prot_uv_slow).publish_state(u16(11) * 0.268f);
+              id(prot_of_fast).publish_state(u16(17) * 0.01f);
+              id(prot_uf_fast).publish_state(u16(19) * 0.01f);
+              id(prot_of_slow).publish_state(u16(21) * 0.01f);
+              id(prot_uf_slow).publish_state(u16(23) * 0.01f);
+              id(prot_of1_time).publish_state(u24(41) * 0.01f);
+              id(prot_uf1_time).publish_state(u24(44) * 0.01f);
+              id(prot_start_time).publish_state(u16(57));
+              id(prot_reconnect_ov).publish_state(u16(61) * 0.268f);
+              id(prot_reconnect_uv).publish_state(u16(63) * 0.268f);
+              id(prot_reconnect_of).publish_state(u16(65) * 0.01f);
+              id(prot_reconnect_uf).publish_state(u16(67) * 0.01f);
+              id(prot_recovery_time).publish_state(u16(69) * 0.02f);
+            } else if (p[0] == 0xDE) {              // parameter block 2: limits & derating
+              id(params_loaded) = true;
+              id(rated_power).publish_state(u16(3) * 0.06027f);
+              id(prot_ov_10min).publish_state(u16(49) * 0.268f);
+              id(prot_bus_over).publish_state(u16(45) * 0.32267f);
+              id(prot_bus_under).publish_state(u16(47) * 0.32267f);
+              const float tp = ntc(u16(51)), td = ntc(u16(54));
+              if (!std::isnan(tp)) id(prot_overtemp).publish_state(tp);
+              if (!std::isnan(td)) id(prot_derate_temp).publish_state(td);
+            }
+            return;
+          }
+
+          // ================= 0xDC model reply (17 bytes) =================
+          if (bytes[3] == 0xDD && p[0] == 0xDC && len >= 8) {
+            char buf[48];
+            snprintf(buf, sizeof(buf), "model %u, version %u, update code %u",
+                     p[1], (unsigned)(u16(2) * 1000u + u16(5)), p[7]);
+            id(model_info).publish_state(buf);
+          }
+
+script:
+  # All UART traffic goes through this queue, so replies never overlap.
+  # Frame: FB FB 06 <cmd> <sub> 00 00 <val_hi> <val_lo> <chk_hi> <chk_lo> FE FE
+  - id: ez1_send
+    mode: queued
+    max_runs: 10
+    parameters:
+      cmd: int
+      sub: int
+      val: int
+    then:
+      - lambda: |-
+          uint8_t f[13] = {0xFB, 0xFB, 0x06, (uint8_t)cmd, (uint8_t)sub, 0, 0,
+                           (uint8_t)(val >> 8), (uint8_t)val, 0, 0, 0xFE, 0xFE};
+          uint16_t c = 0;
+          for (int i = 2; i <= 8; i++) c += f[i];
+          f[9] = c >> 8; f[10] = c & 0xFF;
+          id(uart_inverter).write_array(f, sizeof(f));
+      # Reply (up to 99 bytes) plus the 200 ms framer gap must finish first.
+      - delay: 400ms
+
+  # w = AC watts, 30..800. Vendor encoding: (5e-5 w^2 + 1.0008 w + 18.058) * 4247.88/256
+  - id: set_power
+    parameters:
+      w: float
+    then:
+      - lambda: |-
+          if (w < 30.0f) w = 30.0f;
+          if (w > 800.0f) w = 800.0f;
+          float t = 5e-5f * w * w + 1.0008f * w + 18.058f;
+          int raw = (int)roundf(t * 4247.88134f / 256.0f);
+          id(ez1_send).execute(0xAA, 0xE1, raw);
+          id(ez1_send).execute(0xBB, 0, 0);           // read back the new setpoint
+
+interval:
+  - interval: 5s
+    then:
+      - lambda: |-
+          uint32_t n = ++id(poll_tick);
+          id(ez1_send).execute(0xBB, 0, 0);                         // status, every 5 s
+          if (n % 12 == 0) id(ez1_send).execute(0xDD, 0, 0);        // on/off + protection, every 60 s
+          if ((!id(params_loaded) && n % 6 == 3) || n % 360 == 0) {
+            id(ez1_send).execute(0xDE, 0, 0);                       // rated power, derating
+            id(ez1_send).execute(0xDC, 0, 0);                       // model / DSP version
+          }
+
+
+sensor:
+  # ---------- live values (0xBB, every 5 s) ----------
+  - platform: template
+    name: "AC Power"
+    id: ac_power
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [timeout: 30s]
+  - platform: template
+    name: "Reactive Power"
+    id: reactive_power
+    unit_of_measurement: "var"
+    device_class: reactive_power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [timeout: 30s]
+  - platform: template
+    name: "Apparent Power"
+    id: apparent_power
+    unit_of_measurement: "VA"
+    device_class: apparent_power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [timeout: 30s]
+  - platform: template
+    name: "Total DC Power"
+    id: total_dc_power
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [timeout: 30s]
+  - platform: template
+    name: "CH1 DC Power"
+    id: ch1_dc_power
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [timeout: 30s]
+  - platform: template
+    name: "CH2 DC Power"
+    id: ch2_dc_power
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [timeout: 30s]
+  - platform: template
+    name: "CH1 DC Voltage"
+    id: ch1_dc_voltage
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [timeout: 30s]
+  - platform: template
+    name: "CH2 DC Voltage"
+    id: ch2_dc_voltage
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [timeout: 30s]
+  - platform: template
+    name: "CH1 DC Current"
+    id: ch1_dc_current
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 2
+    filters: [timeout: 30s]
+  - platform: template
+    name: "CH2 DC Current"
+    id: ch2_dc_current
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 2
+    filters: [timeout: 30s]
+  - platform: template
+    name: "Grid Voltage"
+    id: grid_voltage
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [timeout: 30s]
+  - platform: template
+    name: "Grid Frequency"
+    id: grid_frequency
+    unit_of_measurement: "Hz"
+    device_class: frequency
+    state_class: measurement
+    accuracy_decimals: 2
+    filters: [timeout: 30s]
+  - platform: template
+    name: "Temperature"
+    id: inverter_temperature
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [timeout: 30s]
+  - platform: template
+    name: "Effective Power Limit"
+    id: effective_limit
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [timeout: 30s]
+  - platform: template
+    name: "Daily Energy"
+    id: daily_energy
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+  - platform: template
+    name: "CH1 Session Energy"
+    id: ch1_session_energy
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+  - platform: template
+    name: "CH2 Session Energy"
+    id: ch2_session_energy
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+  - platform: template
+    name: "Lifetime Energy"
+    id: lifetime_energy
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+  - platform: template
+    name: "DC Bus Voltage"
+    id: bus_voltage
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters: [timeout: 30s]
+  - platform: template
+    name: "Inverter Run Time"
+    id: inverter_runtime
+    unit_of_measurement: "s"
+    device_class: duration
+    state_class: measurement
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  # ---------- status / settings (0xDD / 0xDE, every 60 s / 30 min) ----------
+  - platform: template
+    name: "GFDI Status"
+    id: gfdi_status
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    name: "IRD Status"
+    id: ird_status
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    name: "Rated Power"
+    id: rated_power
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    name: "Protect Over-Voltage Fast"
+    id: prot_ov_fast
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    entity_category: diagnostic
+  - platform: template
+    name: "Protect Under-Voltage Fast"
+    id: prot_uv_fast
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    entity_category: diagnostic
+  - platform: template
+    name: "Protect Over-Voltage Slow"
+    id: prot_ov_slow
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    entity_category: diagnostic
+  - platform: template
+    name: "Protect Under-Voltage Slow"
+    id: prot_uv_slow
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    entity_category: diagnostic
+  - platform: template
+    name: "Protect Over-Voltage 10-min Average"
+    id: prot_ov_10min
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    entity_category: diagnostic
+  - platform: template
+    name: "Reconnect Over-Voltage"
+    id: prot_reconnect_ov
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    entity_category: diagnostic
+  - platform: template
+    name: "Reconnect Under-Voltage"
+    id: prot_reconnect_uv
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    entity_category: diagnostic
+  - platform: template
+    name: "Protect DC Bus Over-Voltage"
+    id: prot_bus_over
+    unit_of_measurement: "V"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    name: "Protect DC Bus Under-Voltage"
+    id: prot_bus_under
+    unit_of_measurement: "V"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    name: "Protect Over-Frequency Fast"
+    id: prot_of_fast
+    unit_of_measurement: "Hz"
+    accuracy_decimals: 2
+    entity_category: diagnostic
+  - platform: template
+    name: "Protect Under-Frequency Fast"
+    id: prot_uf_fast
+    unit_of_measurement: "Hz"
+    accuracy_decimals: 2
+    entity_category: diagnostic
+  - platform: template
+    name: "Protect Over-Frequency Slow"
+    id: prot_of_slow
+    unit_of_measurement: "Hz"
+    accuracy_decimals: 2
+    entity_category: diagnostic
+  - platform: template
+    name: "Protect Under-Frequency Slow"
+    id: prot_uf_slow
+    unit_of_measurement: "Hz"
+    accuracy_decimals: 2
+    entity_category: diagnostic
+  - platform: template
+    name: "Reconnect Over-Frequency"
+    id: prot_reconnect_of
+    unit_of_measurement: "Hz"
+    accuracy_decimals: 2
+    entity_category: diagnostic
+  - platform: template
+    name: "Reconnect Under-Frequency"
+    id: prot_reconnect_uf
+    unit_of_measurement: "Hz"
+    accuracy_decimals: 2
+    entity_category: diagnostic
+  - platform: template
+    name: "Protect Over-Frequency 1 Trip Time"
+    id: prot_of1_time
+    unit_of_measurement: "s"
+    accuracy_decimals: 2
+    entity_category: diagnostic
+  - platform: template
+    name: "Protect Under-Frequency 1 Trip Time"
+    id: prot_uf1_time
+    unit_of_measurement: "s"
+    accuracy_decimals: 2
+    entity_category: diagnostic
+  - platform: template
+    name: "Grid Start Delay"
+    id: prot_start_time
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    name: "Grid Recovery Time"
+    id: prot_recovery_time
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    name: "Over-Temperature Shutdown"
+    id: prot_overtemp
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    name: "Over-Temperature Derating Start"
+    id: prot_derate_temp
+    unit_of_measurement: "°C"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+  - platform: uptime
+    name: "ESP Uptime"
+
+binary_sensor:
+  - platform: template
+    name: "Alarm Off-Grid"
+    id: alarm_off_grid
+    device_class: problem
+  - platform: template
+    name: "Alarm DC1 Short Circuit"
+    id: alarm_dc1_short
+    device_class: problem
+  - platform: template
+    name: "Alarm DC2 Short Circuit"
+    id: alarm_dc2_short
+    device_class: problem
+  - platform: template
+    name: "Alarm Output Fault"
+    id: alarm_output_fault
+    device_class: problem
+  - platform: template
+    name: "Alarm No Communication"
+    device_class: problem
+    # Vendor raises "nc" when the status poll fails. 30 s = 6 missed polls.
+    lambda: |-
+      return id(last_status_ms) != 0 && millis() - id(last_status_ms) > 30000;
+
+text_sensor:
+  - platform: template
+    name: "Inverter State"
+    id: inverter_state
+    icon: mdi:state-machine
+  - platform: template
+    name: "Alarm Bits"
+    id: alarm_raw
+    icon: mdi:alert-circle-outline
+    entity_category: diagnostic
+  - platform: template
+    name: "DSP Version"
+    id: dsp_version
+    entity_category: diagnostic
+  - platform: template
+    name: "DSP Model Info"
+    id: model_info
+    entity_category: diagnostic
+
+number:
+  - platform: template
+    name: "Power Limit"
+    id: power_limit
+    unit_of_measurement: "W"
+    min_value: 30
+    max_value: 800
+    step: 1
+    # No optimistic / restore: the state comes from the inverter's readback.
+    set_action:
+      - script.execute:
+          id: set_power
+          w: !lambda 'return x;'
+
+  # Write your known total here once (e.g. from the APsystems app) to
+  # kick-start Lifetime Energy. It is not stored itself; it adjusts e_base.
+  - platform: template
+    name: "Set Lifetime Energy"
+    unit_of_measurement: "kWh"
+    entity_category: config
+    mode: box
+    min_value: 0
+    max_value: 999999
+    step: 0.001
+    optimistic: true
+    set_action:
+      - lambda: |-
+          id(e_base) = x - id(e_last_session);
+          id(lifetime_energy).publish_state(x);
+
+switch:
+  - platform: template
+    name: "Inverter Power"
+    id: inverter_onoff
+    icon: mdi:power
+    # DISABLED: take no action at boot. The default (ALWAYS_OFF) would send
+    # the off command every sunrise. State comes from the 0xDD readback.
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          id(ez1_send).execute(0xC1, 0, 0);           // vendor "on"
+          // A setpoint of 0 W (e.g. from an older config's "off") survives C1.
+          float w = id(power_limit).state;
+          if (std::isnan(w) || w < 30.0f) id(set_power).execute(800.0f);
+          id(ez1_send).execute(0xDD, 0, 0);
+    turn_off_action:
+      - lambda: |-
+          id(ez1_send).execute(0xC2, 0, 0);           // vendor "off"
+          id(ez1_send).execute(0xDD, 0, 0);
+
+button:
+  - platform: template
+    name: "Clear GFDI Fault"
+    icon: mdi:alert-remove
+    entity_category: config
+    on_press:
+      - lambda: |-
+          id(ez1_send).execute(0xAA, 0x44, 3);        // vendor gfdi "clear"
+          id(ez1_send).execute(0xDD, 0, 0);
+  - platform: template
+    name: "Refresh Inverter Settings"
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          id(ez1_send).execute(0xDD, 0, 0);
+          id(ez1_send).execute(0xDE, 0, 0);
+          id(ez1_send).execute(0xDC, 0, 0);
+  - platform: restart
+    name: "Restart"

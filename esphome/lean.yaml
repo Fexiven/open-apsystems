@@ -1,0 +1,138 @@
+# APsystems EZ1-M -- lean ESPHome config.
+# Basic metrics and the power limit. Start here and add what you need from
+# full.yaml / PROTOCOL.md.
+
+substitutions:
+  name: apsystems-ez1
+  friendly_name: APsystems EZ1
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-c2-devkitm-1
+  variant: esp32c2
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_XTAL_FREQ_26: "y"
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+uart:
+  id: uart_inverter
+  tx_pin: GPIO2
+  rx_pin: GPIO1
+  baud_rate: 57600
+  debug:                       # drains the UART and hands us one frame per gap
+    direction: RX
+    dummy_receiver: true
+    after:
+      timeout: 200ms
+    sequence:
+      - lambda: |-
+          // 0xBB status reply: FB FB 5C BB <91 bytes> <chk_hi> <chk_lo> FE FE
+          if (bytes.size() != 99 || bytes[0] != 0xFB || bytes[3] != 0xBB) return;
+          uint16_t chk = 0;
+          for (int i = 2; i < 95; i++) chk += bytes[i];
+          if (bytes[95] != (chk >> 8) || bytes[96] != (chk & 0xFF)) return;
+          const uint8_t *p = &bytes[4];
+          auto u16 = [&](int i) { return (uint16_t)((p[i] << 8) | p[i + 1]); };
+
+          id(ac_power).publish_state(u16(30));
+          id(ch1_dc_power).publish_state(u16(16) * 0.02016f * u16(20) * 0.0117f);
+          id(ch2_dc_power).publish_state(u16(18) * 0.02016f * u16(22) * 0.0117f);
+          id(grid_voltage).publish_state(u16(24) * 0.268f);
+
+          uint32_t e1 = ((uint32_t)p[40] << 24) | ((uint32_t)p[41] << 16) | (p[42] << 8) | p[43];
+          uint32_t e2 = ((uint32_t)p[44] << 24) | ((uint32_t)p[45] << 16) | (p[46] << 8) | p[47];
+          id(daily_energy).publish_state((float)(((double)e1 + e2) * 1.674e-8 * 0.925));
+
+          // Power-limit setpoint, decoded with the vendor's formula.
+          uint16_t lim = u16(50);
+          if (lim >= 798) {
+            float t = (lim << 8) / 4247.88134f;
+            float w = roundf((sqrtf(1.0016006f - 0.0002f * (18.058f - t)) - 1.0008f) / 1.0e-4f);
+            if (w > 800.0f) w = 800.0f;
+            if (std::isnan(id(power_limit).state) || fabsf(id(power_limit).state - w) >= 0.5f)
+              id(power_limit).publish_state(w);
+          }
+
+interval:
+  - interval: 5s
+    then:
+      - uart.write:
+          id: uart_inverter
+          data: [0xFB, 0xFB, 0x06, 0xBB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC1, 0xFE, 0xFE]
+
+sensor:
+  - platform: template
+    name: "AC Power"
+    id: ac_power
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [timeout: 30s]
+  - platform: template
+    name: "CH1 DC Power"
+    id: ch1_dc_power
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [timeout: 30s]
+  - platform: template
+    name: "CH2 DC Power"
+    id: ch2_dc_power
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [timeout: 30s]
+  - platform: template
+    name: "Grid Voltage"
+    id: grid_voltage
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [timeout: 30s]
+  - platform: template
+    name: "Daily Energy"         # since sunrise; HA's Energy dashboard handles the reset
+    id: daily_energy
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+
+number:
+  - platform: template
+    name: "Power Limit"
+    id: power_limit
+    unit_of_measurement: "W"
+    min_value: 30
+    max_value: 800
+    step: 1
+    set_action:
+      - lambda: |-
+          float t = 5e-5f * x * x + 1.0008f * x + 18.058f;
+          uint16_t raw = (uint16_t)roundf(t * 4247.88134f / 256.0f);
+          uint8_t hi = raw >> 8, lo = raw & 0xFF;
+          uint16_t c = 0x06 + 0xAA + 0xE1 + hi + lo;
+          uint8_t f[] = {0xFB, 0xFB, 0x06, 0xAA, 0xE1, 0x00, 0x00, hi, lo,
+                         (uint8_t)(c >> 8), (uint8_t)c, 0xFE, 0xFE};
+          id(uart_inverter).write_array(f, sizeof(f));
