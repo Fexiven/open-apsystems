@@ -72,6 +72,14 @@ python3 scripts/vendor_fw/get_ota.py <DEVICE_ID>   # latest DSP/DCM versions on 
 python3 scripts/vendor_fw/dl_ota.py <URL>          # download one of them
 ```
 
+## Troubleshooting
+
+**The inverter shows as offline / 0 W around dusk and at night.** This is normal.
+With no sun the panels produce ~0 W and the EZ1 effectively sleeps, so the local
+API becomes unreachable and the vendor cloud/app reports it offline (the app shows
+"data reception failed"). It comes back on its own in the morning — nothing is
+wrong with the firmware or your config.
+
 ## License
 
 MIT
