@@ -65,6 +65,27 @@ To start from your real total, enter it once in **Set Lifetime Energy**
 `lean.yaml` has no lifetime counter: Home Assistant's Energy dashboard handles
 the daily reset of **Daily Energy** on its own.
 
+## Memory headroom (ESP32-C2)
+
+The ESP32-C2 has only ~191 KB of usable RAM. With Wi-Fi and the ESPHome API
+running, `full.yaml` leaves little free (on the order of 20 KB in my builds), so
+there is not much room to stack extra features on top. Overruns usually do **not**
+fail the static build report — instead the API, or anything that allocates at
+runtime, silently fails to come up. Things that overran it in my testing on an
+EZ1-M:
+
+- `esp32_ble_tracker` + `bluetooth_proxy` (e.g. for Bermuda presence): unstable at
+  runtime, the API stopped starting. A separate, dedicated ESP32 is the better
+  route for BLE proxying.
+- A persistent TLS connection alongside Wi-Fi + API: the handshake runs out of
+  memory. It only fits with mDNS off, a smaller TLS input buffer (~4 KB), and
+  AMPDU off — and even then the headroom is tight.
+
+If you add a feature that handles callbacks from a FreeRTOS task (MQTT, an HTTP
+server, BLE), store the result and apply any ESPHome entity or UART change from
+the main loop (for example in a short `interval:`), not from the task callback —
+component and UART actions are not safe to call off-loop and will crash the device.
+
 ## Vendor firmware tools
 
 ```bash
